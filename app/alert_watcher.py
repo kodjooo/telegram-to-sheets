@@ -3,9 +3,10 @@
 
 Запускается каждые 5 минут и работает независимо от telegram_to_sheets.py:
   1. Читает новые сообщения Telegram с момента собственного курсора (alert_last_id.txt).
-  2. Сверяет их с критичными триггерами из вкладки Categories (непустой столбец "Алерт").
-  3. Совпадения копит в alert_state.json.
-  4. Шлёт ОДНО сводное уведомление в alert_chat_id, но не чаще раза в 30 минут,
+  2. Сразу пересылает [wb-balance] целиком в канал сводки.
+  3. Сверяет их с критичными триггерами из вкладки Categories (непустой столбец "Алерт").
+  4. Совпадения копит в alert_state.json.
+  5. Шлёт ОДНО сводное уведомление в alert_chat_id, но не чаще раза в 30 минут,
      сколько бы логов ни падало. Накопленное за период уходит одним сообщением.
 
 Курсор продвигается каждый запуск, поэтому одно событие учитывается один раз.
@@ -23,20 +24,24 @@ import shutil
 import sqlite3
 import random
 import fcntl
+import hashlib
 from datetime import datetime, timedelta
 
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 from telethon import TelegramClient
+from telethon.errors import RandomIdDuplicateError
+from telethon.tl.functions.messages import ForwardMessagesRequest
 
 from telegram_proxy import get_telegram_proxy
-from telegram_to_sheets import prepare_session_paths, CATEGORY_SHEET_TITLE
+from telegram_to_sheets import prepare_session_paths, CATEGORY_SHEET_TITLE, WB_BALANCE_MARKER
 
 # ===== Константы =====
 BASE_DIR = '/app'
 LOG_PATH = os.path.join(BASE_DIR, 'logs/alert_watcher.log')
 CONFIG_PATH = os.path.join(BASE_DIR, 'config.json')
 CREDENTIALS_FILE = os.path.join(BASE_DIR, 'google-credentials.json')
+WB_BALANCE_LAST_ID_FILE = os.path.join(BASE_DIR, 'logs/wb_balance_last_id.txt')
 ALERT_LAST_ID_FILE = os.path.join(BASE_DIR, 'alert_last_id.txt')
 ALERT_STATE_FILE = os.path.join(BASE_DIR, 'alert_state.json')
 LOCK_PATH = os.path.join(BASE_DIR, 'alert_watcher.lock')
@@ -114,12 +119,10 @@ def can_send(last_sent_iso, now):
 
 # ===== Триггеры =====
 
-def load_alert_triggers():
+def load_alert_triggers(config):
     """Читает критичные триггеры из вкладки Categories: строки с непустым столбцом C ('Алерт').
     Возвращает список пар (trigger, category) в порядке листа."""
     scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
-    with open(CONFIG_PATH, 'r') as f:
-        config = json.load(f)
     creds = ServiceAccountCredentials.from_json_keyfile_name(CREDENTIALS_FILE, scope)
     client_gs = gspread.authorize(creds)
     spreadsheet = client_gs.open_by_key(config['google_sheet_id'])
@@ -140,7 +143,40 @@ def load_alert_triggers():
     # Алерты идут ТОЛЬКО по ручным триггерам из Categories (решение
     # пользователя 2026-07-28): вердикты триажа алертов не поднимают,
     # их место — в ежедневном дайджесте.
-    return config, triggers
+    return triggers
+
+
+async def forward_wb_balance(client, source_id, report_channel_id, messages):
+    if not report_channel_id or int(report_channel_id) == source_id:
+        raise ValueError("Для пересылки баланса WB нужен отдельный report_channel_id.")
+
+    try:
+        with open(WB_BALANCE_LAST_ID_FILE) as cursor:
+            last_forwarded_id = int(cursor.read())
+    except FileNotFoundError:
+        last_forwarded_id = 0
+
+    source = await client.get_input_entity(source_id)
+    destination = await client.get_input_entity(int(report_channel_id))
+    for message in messages:
+        if message.id <= last_forwarded_id:
+            continue
+
+        key = f"wb-balance:{source_id}:{report_channel_id}:{message.id}"
+        random_id = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], 'big', signed=True)
+        try:
+            await client(ForwardMessagesRequest(
+                from_peer=source, id=[message.id], to_peer=destination, random_id=[random_id],
+            ))
+        except RandomIdDuplicateError:
+            logging.info("Баланс WB уже переслан, исходный ID %s.", message.id)
+        else:
+            logging.info("Баланс WB переслан в канал сводки, исходный ID %s.", message.id)
+
+        cursor_tmp = WB_BALANCE_LAST_ID_FILE + '.tmp'
+        with open(cursor_tmp, 'w') as cursor:
+            cursor.write(str(message.id))
+        os.replace(cursor_tmp, WB_BALANCE_LAST_ID_FILE)
 
 
 def find_matches(messages, triggers):
@@ -188,22 +224,10 @@ async def main():
     try:
         os.chdir(BASE_DIR)
 
-        # Триггеры и конфиг тянем первыми. Если не вышло — прерываемся БЕЗ продвижения
-        # курсора, чтобы следующий запуск переразобрал тот же интервал.
-        try:
-            config, triggers = load_alert_triggers()
-        except Exception as e:
-            logging.error("Не удалось загрузить триггеры из Categories: %s", e)
-            return
+        with open(CONFIG_PATH, 'r') as f:
+            config = json.load(f)
 
         alert_chat_id = config.get('alert_chat_id')
-        if not alert_chat_id:
-            logging.warning("alert_chat_id не задан в config.json — уведомления отключены.")
-            return
-        if not triggers:
-            logging.info("Критичных триггеров (столбец 'Алерт') нет — нечего мониторить.")
-            return
-
         session_host_path, tmp_session_name, tmp_session_file = prepare_session_paths(
             config.get('session_name', 'session')
         )
@@ -266,15 +290,32 @@ async def main():
             return
 
         last_id = read_last_id()
-        messages = await client.get_messages(int(config['chat_id']), limit=FETCH_LIMIT, min_id=last_id)
-        new_messages = [m for m in messages if m.id > last_id]
+        source_id = int(config['chat_id'])
+        new_messages = [
+            message async for message in client.iter_messages(
+                source_id, min_id=last_id, limit=FETCH_LIMIT, reverse=True,
+            )
+        ]
+        balance_messages = [
+            message for message in new_messages if WB_BALANCE_MARKER in (message.message or '')
+        ]
+        if balance_messages:
+            await forward_wb_balance(
+                client, source_id, config.get('report_channel_id'), balance_messages,
+            )
+        balance_ids = {message.id for message in balance_messages}
+
+        if not alert_chat_id:
+            if new_messages:
+                save_last_id(new_messages[-1].id)
+            return
+        triggers = load_alert_triggers(config)
 
         state = read_state()
         now = datetime.now()
 
         if new_messages:
-            new_messages.sort(key=lambda m: m.id)
-            matches = find_matches(new_messages, triggers)
+            matches = find_matches([m for m in new_messages if m.id not in balance_ids], triggers)
             if matches:
                 state['pending'].extend(matches)
                 # Защита от бесконечного роста: храним самые свежие.
