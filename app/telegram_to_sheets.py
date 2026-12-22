@@ -22,6 +22,7 @@ from telethon import TelegramClient
 
 from telegram_proxy import get_telegram_proxy
 from wb_balance_digest import WB_BALANCE_MARKER
+from demo_keys_digest import DEMO_KEYS_MARKER
 
 # Константы
 BASE_DIR = '/app'
@@ -501,7 +502,7 @@ async def main():
                     except Exception:
                         continue
                 log_text = row[2]
-                if WB_BALANCE_MARKER in log_text:
+                if any(marker in log_text for marker in (WB_BALANCE_MARKER, DEMO_KEYS_MARKER)):
                     continue
                 logs_data.append({'id': log_id, 'date': log_date, 'text': log_text})
             except Exception as e:

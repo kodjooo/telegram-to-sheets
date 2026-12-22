@@ -3,7 +3,7 @@
 
 Запускается каждые 5 минут и работает независимо от telegram_to_sheets.py:
   1. Читает новые сообщения Telegram с момента собственного курсора (alert_last_id.txt).
-  2. Сразу пересылает [wb-balance] целиком в канал сводки.
+  2. Сразу пересылает [wb-balance] и [demo-keys] целиком в канал сводки.
   3. Сверяет их с критичными триггерами из вкладки Categories (непустой столбец "Алерт").
   4. Совпадения копит в alert_state.json.
   5. Шлёт ОДНО сводное уведомление в alert_chat_id, но не чаще раза в 30 минут,
@@ -35,6 +35,7 @@ from telethon.tl.functions.messages import ForwardMessagesRequest
 
 from telegram_proxy import get_telegram_proxy
 from telegram_to_sheets import prepare_session_paths, CATEGORY_SHEET_TITLE, WB_BALANCE_MARKER
+from demo_keys_digest import DEMO_KEYS_MARKER
 
 # ===== Константы =====
 BASE_DIR = '/app'
@@ -42,6 +43,7 @@ LOG_PATH = os.path.join(BASE_DIR, 'logs/alert_watcher.log')
 CONFIG_PATH = os.path.join(BASE_DIR, 'config.json')
 CREDENTIALS_FILE = os.path.join(BASE_DIR, 'google-credentials.json')
 WB_BALANCE_LAST_ID_FILE = os.path.join(BASE_DIR, 'logs/wb_balance_last_id.txt')
+DEMO_KEYS_LAST_ID_FILE = os.path.join(BASE_DIR, 'logs/demo_keys_last_id.txt')
 ALERT_LAST_ID_FILE = os.path.join(BASE_DIR, 'alert_last_id.txt')
 ALERT_STATE_FILE = os.path.join(BASE_DIR, 'alert_state.json')
 LOCK_PATH = os.path.join(BASE_DIR, 'alert_watcher.lock')
@@ -146,37 +148,47 @@ def load_alert_triggers(config):
     return triggers
 
 
-async def forward_wb_balance(client, source_id, report_channel_id, messages):
+async def forward_report_signal(client, source_id, report_channel_id, messages, *, cursor_path, key_prefix):
     if not report_channel_id or int(report_channel_id) == source_id:
-        raise ValueError("Для пересылки баланса WB нужен отдельный report_channel_id.")
+        raise ValueError("Для пересылки сигнала нужен отдельный report_channel_id.")
 
     try:
-        with open(WB_BALANCE_LAST_ID_FILE) as cursor:
+        with open(cursor_path) as cursor:
             last_forwarded_id = int(cursor.read())
     except FileNotFoundError:
         last_forwarded_id = 0
 
     source = await client.get_input_entity(source_id)
     destination = await client.get_input_entity(int(report_channel_id))
-    for message in messages:
+    for message in sorted(messages, key=lambda message: message.id):
         if message.id <= last_forwarded_id:
             continue
 
-        key = f"wb-balance:{source_id}:{report_channel_id}:{message.id}"
+        key = f"{key_prefix}:{source_id}:{report_channel_id}:{message.id}"
         random_id = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], 'big', signed=True)
         try:
             await client(ForwardMessagesRequest(
                 from_peer=source, id=[message.id], to_peer=destination, random_id=[random_id],
             ))
         except RandomIdDuplicateError:
-            logging.info("Баланс WB уже переслан, исходный ID %s.", message.id)
+            logging.info("Сигнал %s уже переслан, исходный ID %s.", key_prefix, message.id)
         else:
-            logging.info("Баланс WB переслан в канал сводки, исходный ID %s.", message.id)
+            logging.info("Сигнал %s переслан в канал сводки, исходный ID %s.", key_prefix, message.id)
 
-        cursor_tmp = WB_BALANCE_LAST_ID_FILE + '.tmp'
+        cursor_tmp = cursor_path + '.tmp'
         with open(cursor_tmp, 'w') as cursor:
             cursor.write(str(message.id))
-        os.replace(cursor_tmp, WB_BALANCE_LAST_ID_FILE)
+        os.replace(cursor_tmp, cursor_path)
+
+
+async def forward_wb_balance(client, source_id, report_channel_id, messages):
+    await forward_report_signal(client, source_id, report_channel_id, messages,
+                                cursor_path=WB_BALANCE_LAST_ID_FILE, key_prefix='wb-balance')
+
+
+async def forward_demo_keys(client, source_id, report_channel_id, messages):
+    await forward_report_signal(client, source_id, report_channel_id, messages,
+                                cursor_path=DEMO_KEYS_LAST_ID_FILE, key_prefix='demo-keys')
 
 
 def find_matches(messages, triggers):
@@ -296,14 +308,14 @@ async def main():
                 source_id, min_id=last_id, limit=FETCH_LIMIT, reverse=True,
             )
         ]
-        balance_messages = [
-            message for message in new_messages if WB_BALANCE_MARKER in (message.message or '')
-        ]
-        if balance_messages:
-            await forward_wb_balance(
-                client, source_id, config.get('report_channel_id'), balance_messages,
-            )
-        balance_ids = {message.id for message in balance_messages}
+        signal_ids = set()
+        for marker, forward in ((WB_BALANCE_MARKER, forward_wb_balance),
+                                (DEMO_KEYS_MARKER, forward_demo_keys)):
+            messages = [message for message in new_messages
+                        if marker in (message.message or '') and message.id not in signal_ids]
+            if messages:
+                await forward(client, source_id, config.get('report_channel_id'), messages)
+                signal_ids.update(message.id for message in messages)
 
         if not alert_chat_id:
             if new_messages:
@@ -315,7 +327,7 @@ async def main():
         now = datetime.now()
 
         if new_messages:
-            matches = find_matches([m for m in new_messages if m.id not in balance_ids], triggers)
+            matches = find_matches([m for m in new_messages if m.id not in signal_ids], triggers)
             if matches:
                 state['pending'].extend(matches)
                 # Защита от бесконечного роста: храним самые свежие.
