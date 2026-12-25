@@ -27,6 +27,24 @@ class DemoKeysDigestTests(unittest.TestCase):
         text = 'Новый формат\nКлюч обновлён полностью.\nЕщё строка!'
         self.assertEqual(demo_keys_digest_line([self.row(1, text=text+' {"status":"ok","nested":{"x":1}}')], now=self.now), '🔑 [demo-keys] '+text)
 
+    def test_multiple_service_json_tails_removed(self):
+        for suffix in (' {"problems":[{"status":"expired"}]} []',
+                       ' {"a":1} [1,2] \n {"last":true}  '):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(demo_keys_digest_line([self.row(1, text='Полный текст\nВторая строка'+suffix)], now=self.now),
+                                 '🔑 [demo-keys] Полный текст\nВторая строка')
+
+    def test_plain_brackets_prose_and_malformed_tail_preserved(self):
+        for text in ('Текст [обычные скобки]', 'Текст {не JSON}',
+                     'Текст {"a":1} [] и продолжение', 'Текст {"problems":['):
+            with self.subTest(text=text):
+                self.assertEqual(demo_keys_digest_line([self.row(1, text=text)], now=self.now),
+                                 '🔑 [demo-keys] '+text)
+
+    def test_json_only_sequence_fallback_unchanged(self):
+        text = '{"problems":[]} []'
+        self.assertEqual(demo_keys_digest_line([self.row(1, text=text)], now=self.now), '🔑 [demo-keys] '+text)
+
     def test_unknown_and_malformed_json_preserved(self):
         for text in ('Незнакомый формат', 'Текст {не JSON}', 'Текст {"broken":', 'Текст {"a":1} и продолжение'):
             self.assertEqual(demo_keys_digest_line([self.row(1, text=text)], now=self.now), '🔑 [demo-keys] '+text)

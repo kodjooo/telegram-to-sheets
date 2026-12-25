@@ -7,18 +7,27 @@ DEMO_KEYS_MARKER = '[demo-keys]'
 
 
 def _human_text(message):
-    # Strip only a complete trailing JSON object/array, separated from prose.
-    # A brace in ordinary text or an incomplete JSON fragment stays untouched.
+    # A service tail can contain several whitespace-separated JSON values.
+    # Strip only complete objects/arrays through the end, preserving prose.
     decoder = json.JSONDecoder()
     for index, character in enumerate(message):
         if character not in '[{' or (index and not message[index - 1].isspace()):
             continue
-        try:
-            value, end = decoder.raw_decode(message, index)
-        except ValueError:
-            continue
-        if isinstance(value, (dict, list)) and not message[end:].strip():
-            return message[:index].strip()
+        position = index
+        while position < len(message):
+            try:
+                value, end = decoder.raw_decode(message, position)
+            except ValueError:
+                break
+            if not isinstance(value, (dict, list)):
+                break
+            if end == len(message) or not message[end:].strip():
+                return message[:index].strip()
+            if not message[end].isspace():
+                break
+            position = end
+            while position < len(message) and message[position].isspace():
+                position += 1
     return message.strip()
 
 
